@@ -1,0 +1,124 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: devops_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d devops_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+        env:
+          TEST_DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/devops_test
+      - name: Prepare Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install --quiet 'ansible-core>=2.18,<2.19'
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      - name: Deploy and check idempotence
+        env:
+          ANSIBLE_NOCOLOR: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ansible-playbook -i localhost, deploy.yml | tee "$RUNNER_TEMP/first.log"
+          docker compose ps --format '{{.Service}} {{.Status}} {{.Ports}}' | tee "$RUNNER_TEMP/ps.log"
+          npm run verify | tee "$RUNNER_TEMP/verify.log"
+          docker compose ps -q | sort > "$RUNNER_TEMP/before"
+          ansible-playbook -i localhost, deploy.yml | tee "$RUNNER_TEMP/second.log"
+          docker compose ps -q | sort > "$RUNNER_TEMP/after"
+          diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          grep -Eq '^localhost +:.*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/second.log"
+          npm run verify
+          {
+            echo '## DevOps Final Project · Ubuntu 24.04'
+            echo '### Docker Compose and monitoring'
+            echo '```'
+            cat "$RUNNER_TEMP/ps.log" "$RUNNER_TEMP/verify.log"
+            echo '```'
+            echo '### Ansible · localhost · /opt/devops-final'
+            echo '```'
+            for pass in first second; do
+              echo "$pass run — ansible-playbook -i localhost, deploy.yml"
+              grep '^localhost ' "$RUNNER_TEMP/$pass.log"
+            done
+            echo 'All container IDs unchanged'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Diagnostics
+        if: failure()
+        run: docker compose logs --tail=40
+
+  build-and-push:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set lowercase image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Publish latest and full SHA
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+      - name: Verify published tags
+        run: |
+          echo '## GitHub Container Registry' >> "$GITHUB_STEP_SUMMARY"
+          for tag in latest "$GITHUB_SHA"; do
+            docker buildx imagetools inspect "$IMAGE:$tag" | grep -F "${{ steps.publish.outputs.digest }}"
+            echo "- \`$IMAGE:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "Digest: \`${{ steps.publish.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
