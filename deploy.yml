@@ -76,16 +76,26 @@
         chdir: "{{ project_dir }}"
       changed_when: false
 
+    - name: Inspect running services and their health
+      ansible.builtin.command:
+        cmd: docker compose ps --format json
+        chdir: "{{ project_dir }}"
+      register: current_stack
+      changed_when: false
+
+    - name: Identify healthy services
+      ansible.builtin.set_fact:
+        healthy_services: >-
+          {{ current_stack.stdout_lines | map('from_json')
+             | selectattr('State', 'equalto', 'running')
+             | selectattr('Health', 'equalto', 'healthy')
+             | map(attribute='Service') | sort | list }}
+
     - name: Start stack and wait for healthy containers
       ansible.builtin.command:
-        cmd: >-
-          docker compose up -d --wait --wait-timeout 180
-          {{ '--build --force-recreate' if files.changed or code.changed else '' }}
+        cmd: docker compose up -d --wait --wait-timeout 180 --build --force-recreate
         chdir: "{{ project_dir }}"
-      register: compose_up
-      changed_when: >-
-        files.changed or code.changed or
-        ((compose_up.stdout ~ compose_up.stderr) is search('(?i)\\b(created|started|recreated|pulled|built)\\b'))
+      when: files.changed or code.changed or healthy_services != ['app', 'grafana', 'prometheus']
 
     - name: Confirm the application is healthy
       ansible.builtin.uri:
